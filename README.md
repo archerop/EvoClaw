@@ -1,3 +1,106 @@
+# Fork Notes
+
+This fork adds an experimental EvoClaw adapter for running the restored Claude Code Agent Team runtime.
+
+## Main changes
+
+- Added a new single-milestone agent framework: `claude-code-agent-team`.
+- The adapter launches the restored Claude Code runtime through:
+
+```text
+~/claude_code_free/claude-code-rev/src/bootstrap-entry.ts
+````
+
+* The adapter is intended for `harness.e2e.run_milestone`.
+* Continuous `run_e2e` support is not part of the current v1 scope.
+* Added a custom Agent Team prompt: `milestone_v1_agent_team`.
+* Added protocol validation for true Agent Team execution:
+
+  * real `Task`/Agent launcher usage
+  * named teammate spawning
+  * `SendMessage`
+  * subagent transcript extraction
+  * sidechain entry counting
+  * lead direct edit detection
+* Added a tag-driven wrapper around the restored runtime.
+  The wrapper watches for:
+
+```text
+agent-impl-{milestone_id}
+```
+
+and terminates the process group after the expected tag appears.
+
+* Added wrapper trace logging and timeout artifact salvage.
+
+## Prerequisites
+
+1. Build or clone the restored Claude Code runtime:
+
+```bash
+cd ~/claude_code_free/claude-code-rev
+bun install
+python3 smoke_tests/watch_tool_matrix_smoke.py
+```
+
+2. Ensure EvoClaw data and milestone Docker images are available.
+
+3. Set API key:
+
+```bash
+export UNIFIED_API_KEY=...
+```
+
+## Example: run a single milestone with Agent Team
+
+```bash
+export DATA_ROOT="$HOME/evoclaw-work/EvoClaw-data"
+export REPO_FULL="burntsushi_ripgrep_14.1.1_15.0.0"
+export WORKSPACE="$DATA_ROOT/BurntSushi_ripgrep_14.1.1_15.0.0"
+
+export MID="milestone_seed_292bc54_1"
+export IMAGE="$REPO_FULL/$MID:latest"
+export MODEL="claude-haiku-4-5-20251001"
+export TRIAL_NAME="ripgrep_${MID}_agent_team_$(date +%Y%m%d_%H%M%S)"
+
+export CLAUDE_CODE_AGENT_TEAM_INSTALL_DEPS=1
+export CLAUDE_CODE_AGENT_TEAM_MAX_TURNS=140
+export CLAUDE_CODE_AGENT_TEAM_MAX_BUDGET_USD=6.00
+
+python -m harness.e2e.run_milestone \
+  --workspace-root "$WORKSPACE" \
+  --milestone-id "$MID" \
+  --srs-path "$WORKSPACE/srs/$MID/SRS.md" \
+  --image "$IMAGE" \
+  --agent claude-code-agent-team \
+  --model "$MODEL" \
+  --prompt-version milestone_v1_agent_team \
+  --timeout 1500 \
+  --reasoning-effort low \
+  --trial-name "$TRIAL_NAME" \
+  --keep
+```
+
+## Important limitations
+
+* This adapter is experimental.
+* v1 supports single milestone runs only.
+* The restored Claude Code Agent Team runtime may not exit naturally after completion, so the adapter relies on the expected git tag as the completion signal.
+* `TeamDelete` is not required and should not be called after the final tag.
+* Protocol validity and task resolution are separate:
+
+  * `agent_team_protocol_valid=true` means real Agent Team execution happened.
+  * `resolved=true` means the EvoClaw milestone passed evaluation.
+
+# Fork Notes end
+
+-------------------------------------------------------------------------------
+
+
+
+
+
+
 <p align="center">
   <img src="assets/banner.png" width="720" alt="EvoClaw Banner" />
 </p>
