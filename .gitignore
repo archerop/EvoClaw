@@ -265,3 +265,5 @@ trial_configs/*
 !trial_configs/codex_gpt-5.4.yaml
 !trial_configs/codex_gpt-5.5.yaml
 .evoclaw/
+checkmeta.txt
+find_minimal_milestone

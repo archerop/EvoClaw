@@ -184,6 +184,9 @@ class MilestoneRunner:
         """
         self.workspace_root = Path(workspace_root)
         self.milestone_id = milestone_id
+        # Single source of truth for the completion tag.  Phase 4 (_verify_tag_exists),
+        # Phase 5 (_extract_snapshot), AgentRunner, and the adapter wrapper all use this.
+        self.expected_tag = f"agent-impl-{self.milestone_id}"
         self.srs_path = Path(srs_path)
         self.output_dir = Path(output_dir)
         self.model = model
@@ -245,6 +248,9 @@ class MilestoneRunner:
             log_dir=self.log_dir,
             agent_name=self.agent_name,
             reasoning_effort=self.reasoning_effort,
+            # Forwarded to claude-code-agent-team so its process-wrapper monitors
+            # the exact same tag that Phase 4 and Phase 5 expect.
+            expected_tag=self.expected_tag,
         )
 
         # Initialize SrcFileFilter for tar filtering
@@ -435,7 +441,7 @@ class MilestoneRunner:
                 # Wait before retry (unless it's the last attempt)
                 if attempt < max_retries:
                     wait_seconds = retry_delay
-                    if self.agent_runner._last_model_unavailable:
+                    if getattr(self.agent_runner, "_last_model_unavailable", False):
                         hint = self.agent_runner._last_model_hint or (
                             f"Repeated 500 errors observed for model '{self.model}'. "
                             "This may be transient; if persistent, try a different model alias."
@@ -681,9 +687,8 @@ git tag agent-impl-{self.milestone_id}
         Returns:
             True if tag exists
         """
-        tag_name = f"agent-impl-{self.milestone_id}"
-        result = self.container_setup.docker_exec_git("tag", "-l", tag_name)
-        return tag_name in result.stdout
+        result = self.container_setup.docker_exec_git("tag", "-l", self.expected_tag)
+        return self.expected_tag in result.stdout
 
     def _apply_test_masking(self) -> dict:
         """Apply test masking to prevent information leakage.
@@ -1035,7 +1040,7 @@ echo "parent=$(git rev-parse --short HEAD~1 2>/dev/null || echo 'none')"
         Raises:
             RuntimeError: If extraction fails
         """
-        tag_name = f"agent-impl-{self.milestone_id}"
+        tag_name = self.expected_tag
         # Save to evaluation/ directory
         eval_dir = self.output_dir / "evaluation"
         eval_dir.mkdir(parents=True, exist_ok=True)
@@ -1500,7 +1505,7 @@ Output Structure:
     parser.add_argument(
         "--agent",
         default="claude-code",
-        choices=["claude-code", "codex", "gemini-cli", "openhands"],
+        choices=["claude-code", "codex", "gemini-cli", "openhands", "claude-code-agent-team"],
         help="Agent framework to use (default: claude-code)",
     )
     parser.add_argument(

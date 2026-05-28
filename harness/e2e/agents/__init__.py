@@ -17,6 +17,7 @@ from harness.e2e.agents.base import (
     register_framework,
 )
 from harness.e2e.agents.claude_code import ClaudeCodeFramework
+from harness.e2e.agents.claude_code_agent_team import ClaudeCodeAgentTeamFramework
 from harness.e2e.agents.codex import CodexFramework
 from harness.e2e.agents.gemini import GeminiFramework
 from harness.e2e.agents.openhands import OpenHandsFramework
@@ -24,6 +25,7 @@ from harness.e2e.agents.openhands import OpenHandsFramework
 __all__ = [
     "AgentFramework",
     "ClaudeCodeFramework",
+    "ClaudeCodeAgentTeamFramework",
     "CodexFramework",
     "GeminiFramework",
     "OpenHandsFramework",

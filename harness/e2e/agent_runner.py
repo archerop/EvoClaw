@@ -52,6 +52,7 @@ class AgentRunner:
         include_directories: Optional[list[str]] = None,
         drop_params: bool = False,
         api_router: bool = False,
+        expected_tag: Optional[str] = None,
     ):
         """Initialize agent runner.
 
@@ -68,6 +69,11 @@ class AgentRunner:
             drop_params: Deprecated, use api_router instead.
             api_router: If True, don't pass *_BASE_URL env vars to docker exec
                 (rely on the in-container router set up by ContainerSetup).
+            expected_tag: Git tag the agent is expected to create (e.g.,
+                "agent-impl-M001"). Forwarded to the framework only when
+                agent_name == "claude-code-agent-team" to avoid passing an
+                unexpected kwarg to frameworks that don't declare **kwargs
+                (e.g., OpenHands).
         """
         self.container_name = container_name
         self.workdir = workdir
@@ -88,6 +94,11 @@ class AgentRunner:
             framework_kwargs["use_sdk"] = use_sdk
         if include_directories:
             framework_kwargs["include_directories"] = include_directories
+        # Only forward expected_tag to the framework that requires it.
+        # Gating by agent_name prevents passing an unexpected kwarg to frameworks
+        # like OpenHandsFramework whose __init__ does not accept **kwargs.
+        if expected_tag is not None and agent_name == "claude-code-agent-team":
+            framework_kwargs["expected_tag"] = expected_tag
 
         # Initialize framework via strategy pattern
         self._framework: AgentFramework = get_agent_framework(agent_name, **framework_kwargs)
@@ -95,6 +106,11 @@ class AgentRunner:
         self.logger = logging.getLogger(f"agent.{container_name}")
         self._last_auth_error = False  # Set by _execute_with_streaming on auth failures
         self._last_rate_limit = False  # Set by _execute_with_streaming on rate limit
+        self._rate_limit_reset_seconds: Optional[int] = None
+        self._last_model_unavailable = False
+        self._last_model_hint: Optional[str] = None
+        self._last_invalid_session = False
+        self._last_fatal_error: Optional[str] = None
 
     def _get_exec_env_vars(self) -> list[str]:
         """Return env var args for docker exec.
@@ -114,12 +130,48 @@ class AgentRunner:
             filtered.append(env_vars[i])
             i += 1
         return filtered
-        self._rate_limit_reset_seconds: Optional[int] = None  # Seconds until rate limit resets
-        # Set when repeated 500 errors suggest a possible model/backend compatibility issue (inferred).
-        self._last_model_unavailable = False
-        self._last_model_hint: Optional[str] = None  # Human-readable remediation hint
-        self._last_invalid_session = False  # Set when resume session ID is invalid
-        self._last_fatal_error: Optional[str] = None  # Set on fatal config errors (no retry)
+
+    def _salvage_agent_team_artifacts(self) -> None:
+        """Best-effort copy of claude-code-agent-team artifacts after timeout."""
+        if not self.log_dir:
+            return
+        logs_dir = self.log_dir / "claude_code_agent_team"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        subagents_dst = logs_dir / "subagents"
+        subagents_dst.mkdir(parents=True, exist_ok=True)
+        for src, dst_name in [
+            ("/tmp/adapter_summary.json", "adapter_summary.json"),
+            ("/tmp/claude_agent_team_debug.jsonl", "debug.jsonl"),
+            ("/tmp/run_cat_wrapper_trace.log", "run_cat_wrapper_trace.log"),
+        ]:
+            try:
+                result = subprocess.run(
+                    ["docker", "cp", f"{self.container_name}:{src}", str(logs_dir / dst_name)],
+                    capture_output=True, check=False, timeout=15,
+                )
+                if result.returncode == 0:
+                    self.logger.debug("Salvaged %s from container", dst_name)
+                else:
+                    self.logger.debug("Could not salvage %s (may not exist)", dst_name)
+            except Exception as exc:
+                self.logger.debug("Salvage docker cp %s failed: %s", dst_name, exc)
+        try:
+            result = subprocess.run(
+                ["docker", "cp",
+                 f"{self.container_name}:/tmp/claude_code_agent_team_subagents/.",
+                 str(subagents_dst)],
+                capture_output=True, check=False, timeout=30,
+            )
+            if result.returncode == 0:
+                count = len(list(subagents_dst.glob("*.jsonl")))
+                self.logger.debug("Salvaged %d subagent transcript(s) from container", count)
+            else:
+                self.logger.debug("Could not salvage subagent transcripts (may not exist)")
+        except Exception as exc:
+            self.logger.debug("Salvage subagent transcripts failed: %s", exc)
+        self.logger.warning(
+            "Timeout salvage complete for claude-code-agent-team. Artifacts: %s", logs_dir
+        )
 
     # Auth error patterns from agent CLI/API responses
     _AUTH_ERROR_PATTERNS = [
@@ -792,6 +844,8 @@ class AgentRunner:
                 self._run_command(
                     ["docker", "exec", self.container_name, "rm", "-f", container_prompt_path], check=False
                 )
+                if self.agent_name == "claude-code-agent-team" and self.log_dir:
+                    self._salvage_agent_team_artifacts()
                 return False
 
             stdout_thread.join()
