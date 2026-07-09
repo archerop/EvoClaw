@@ -1140,6 +1140,7 @@ def get_parser(framework: str) -> AgentLogParser:
     # Import implementations to trigger registration
     from harness.e2e.log_parser import claude_code  # noqa: F401
     from harness.e2e.log_parser import claude_code_agent_team  # noqa: F401
+    from harness.e2e.log_parser import claude_code_agent_team_official  # noqa: F401
     from harness.e2e.log_parser import codex  # noqa: F401
     from harness.e2e.log_parser import gemini  # noqa: F401  # registers as "gemini-cli"
     from harness.e2e.log_parser import openhands  # noqa: F401

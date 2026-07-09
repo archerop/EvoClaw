@@ -97,7 +97,10 @@ class AgentRunner:
         # Only forward expected_tag to the framework that requires it.
         # Gating by agent_name prevents passing an unexpected kwarg to frameworks
         # like OpenHandsFramework whose __init__ does not accept **kwargs.
-        if expected_tag is not None and agent_name == "claude-code-agent-team":
+        if expected_tag is not None and agent_name in {
+            "claude-code-agent-team",
+            "claude-code-agent-team-official",
+        }:
             framework_kwargs["expected_tag"] = expected_tag
 
         # Initialize framework via strategy pattern
@@ -171,6 +174,83 @@ class AgentRunner:
             self.logger.debug("Salvage subagent transcripts failed: %s", exc)
         self.logger.warning(
             "Timeout salvage complete for claude-code-agent-team. Artifacts: %s", logs_dir
+        )
+
+    def _salvage_official_agent_team_artifacts(self) -> None:
+        """Best-effort copy of claude-code-agent-team-official artifacts after timeout."""
+        if not self.log_dir:
+            return
+        logs_dir = self.log_dir / "claude_code_agent_team_official"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        for src, dst_name in [
+            ("/tmp/adapter_summary.json", "adapter_summary.json"),
+            ("/tmp/run_official_cat_wrapper_trace.log", "wrapper_trace.log"),
+            ("/tmp/hook_events.jsonl", "hook_events.jsonl"),
+            ("/tmp/claude_at_official_snap_logs/state_snapshots.jsonl", "state_snapshots.jsonl"),
+            # Vendored profiler watcher event streams (inotify + poll).
+            ("/tmp/claude_at_official_snap_logs/file_events.jsonl", "file_events.jsonl"),
+            ("/tmp/claude_at_official_snap_logs/fs_watcher_events.jsonl", "fs_watcher_events.jsonl"),
+        ]:
+            try:
+                result = subprocess.run(
+                    ["docker", "cp", f"{self.container_name}:{src}", str(logs_dir / dst_name)],
+                    capture_output=True, check=False, timeout=15,
+                )
+                if result.returncode == 0:
+                    self.logger.debug("Salvaged %s from container", dst_name)
+                else:
+                    self.logger.debug("Could not salvage %s (may not exist)", dst_name)
+            except Exception as exc:
+                self.logger.debug("Salvage docker cp %s failed: %s", dst_name, exc)
+        try:
+            cts_dst = logs_dir / "captured_team_state"
+            cts_dst.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["docker", "cp",
+                 f"{self.container_name}:/tmp/claude_at_official_snap_logs/captured_team_state/.",
+                 str(cts_dst)],
+                capture_output=True, check=False, timeout=30,
+            )
+        except Exception as exc:
+            self.logger.debug("Salvage captured_team_state failed: %s", exc)
+        # --- teams/ and tasks/ PARENT dirs (ROOT-PATH FIX) ---
+        # Mirror the normal extract_raw_logs path so salvage captures the real
+        # UUID-scoped .claude/teams/<uuid>/ and .claude/tasks/<uuid>/ dirs.
+        # Missing-safe: absent source → cp returns non-zero; log and continue.
+        for _src, _dstname in [
+            ("/home/fakeroot/.claude/teams", "teams"),
+            ("/home/fakeroot/.claude/tasks", "tasks"),
+        ]:
+            try:
+                _dst = logs_dir / _dstname
+                _dst.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["docker", "cp", f"{self.container_name}:{_src}/.", str(_dst)],
+                    capture_output=True, check=False, timeout=30,
+                )
+            except Exception as exc:
+                self.logger.debug("Salvage %s failed: %s", _dstname, exc)
+        # --- ~/.claude/projects transcripts (lead + subagents/) — D.1 lifeline ---
+        # Mirror of extract_raw_logs for the timeout path. Missing-safe: if the
+        # source path is absent the cp returns non-zero; log and continue.
+        try:
+            projects_dst = logs_dir / "project_transcripts"
+            projects_dst.mkdir(parents=True, exist_ok=True)
+            result = subprocess.run(
+                ["docker", "cp",
+                 f"{self.container_name}:/home/fakeroot/.claude/projects/.",
+                 str(projects_dst)],
+                capture_output=True, check=False, timeout=60,
+            )
+            if result.returncode == 0:
+                count = len(list(projects_dst.rglob("*.jsonl")))
+                self.logger.debug("Salvaged %d project transcript(s) from container", count)
+            else:
+                self.logger.debug("Could not salvage project transcripts (may not exist)")
+        except Exception as exc:
+            self.logger.debug("Salvage project transcripts failed: %s", exc)
+        self.logger.warning(
+            "Timeout salvage complete for claude-code-agent-team-official. Artifacts: %s", logs_dir
         )
 
     # Auth error patterns from agent CLI/API responses
@@ -846,6 +926,8 @@ class AgentRunner:
                 )
                 if self.agent_name == "claude-code-agent-team" and self.log_dir:
                     self._salvage_agent_team_artifacts()
+                elif self.agent_name == "claude-code-agent-team-official" and self.log_dir:
+                    self._salvage_official_agent_team_artifacts()
                 return False
 
             stdout_thread.join()

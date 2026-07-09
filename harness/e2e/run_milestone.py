@@ -43,6 +43,116 @@ logger = logging.getLogger("e2e.run_milestone")
 
 PROMPT_DIR = Path(__file__).parent / "prompt"
 
+# --- Prompt-selection safety for the official Agent Team adaptor -------------
+# The official Agent Team adaptor exists to produce a member-level Agent Team
+# workflow for the external profiler. A plain single-engineer prompt (e.g.
+# `milestone_v1`) lets the model solve the milestone solo — it may pass the
+# benchmark but produces NO Agent Team workflow to reconstruct. So this adaptor
+# must not silently run with a non-Agent-Team prompt.
+AGENT_TEAM_OFFICIAL = "claude-code-agent-team-official"
+DEFAULT_AGENT_TEAM_PROMPT = "milestone_v1_agent_team_official"
+DEFAULT_PROMPT = "milestone_v1"
+
+# Valid prompt kinds. `agent_team` prompts delegate to teammates (safe for the
+# official AT adaptor); `single_agent` prompts solve solo (unsafe for it).
+PROMPT_KIND_AGENT_TEAM = "agent_team"
+PROMPT_KIND_SINGLE_AGENT = "single_agent"
+PROMPT_KINDS = (PROMPT_KIND_SINGLE_AGENT, PROMPT_KIND_AGENT_TEAM)
+
+# Registry of known prompt templates and their kind. `--prompt-version` remains
+# extensible: it selects a registered template here, OR any custom version whose
+# kind is declared explicitly via `--prompt-kind`. Add new templates here as they
+# are created (each new one MUST declare its kind).
+PROMPT_METADATA = {
+    "milestone_v1": {"kind": PROMPT_KIND_SINGLE_AGENT},
+    "milestone_v1_agent_team": {"kind": PROMPT_KIND_AGENT_TEAM},
+    "milestone_v1_agent_team_official": {"kind": PROMPT_KIND_AGENT_TEAM},
+}
+
+
+def prompt_kind_of(
+    prompt_version: str, prompt_kind: Optional[str] = None
+) -> Optional[str]:
+    """Return the kind of a prompt version.
+
+    Precedence: an explicit ``--prompt-kind`` declaration wins; otherwise the
+    registered kind in PROMPT_METADATA; otherwise ``None`` (unknown/undeclared).
+    """
+    if prompt_kind:
+        return prompt_kind
+    meta = PROMPT_METADATA.get(prompt_version)
+    return meta["kind"] if meta else None
+
+
+def resolve_prompt_version(
+    agent_name: str,
+    prompt_version: Optional[str],
+    allow_non_agent_team_prompt: bool = False,
+    prompt_kind: Optional[str] = None,
+) -> str:
+    """Resolve the effective prompt version, enforcing Agent-Team prompt safety.
+
+    ``prompt_version=None`` means the user did not pass ``--prompt-version``.
+    ``prompt_kind`` is an optional explicit kind declaration (``--prompt-kind``)
+    for custom/unregistered prompt versions.
+
+    Rules:
+    - Non-Agent-Team agents: unchanged; ``None`` -> ``milestone_v1``; any explicit
+      version is passed through (file-existence is validated later at load time).
+    - ``claude-code-agent-team-official``:
+        * no explicit prompt -> ``milestone_v1_agent_team_official``.
+        * explicit prompt of kind ``agent_team`` (registered or declared) -> allowed.
+        * explicit prompt of kind ``single_agent`` -> rejected unless
+          ``allow_non_agent_team_prompt``.
+        * explicit prompt of unknown kind (unregistered, no ``--prompt-kind``) ->
+          rejected asking for an explicit ``--prompt-kind`` declaration (it is NOT
+          silently treated as non-Agent-Team); ``allow_non_agent_team_prompt``
+          remains available only for intentionally unsafe use.
+
+    Returns the resolved prompt version string; raises ValueError on an unsafe or
+    undeclared explicit choice for the official AT adaptor.
+    """
+    is_at_official = agent_name == AGENT_TEAM_OFFICIAL
+
+    if prompt_version is None:
+        return DEFAULT_AGENT_TEAM_PROMPT if is_at_official else DEFAULT_PROMPT
+
+    if not is_at_official:
+        return prompt_version
+
+    kind = prompt_kind_of(prompt_version, prompt_kind)
+
+    if kind == PROMPT_KIND_AGENT_TEAM:
+        return prompt_version
+
+    if allow_non_agent_team_prompt:
+        # Intentionally unsafe override for a single_agent or undeclared prompt.
+        return prompt_version
+
+    if kind == PROMPT_KIND_SINGLE_AGENT:
+        raise ValueError(
+            f"Agent '{AGENT_TEAM_OFFICIAL}' requires an Agent Team prompt, but "
+            f"--prompt-version '{prompt_version}' is a single_agent prompt.\n"
+            f"  A single_agent prompt (e.g. '{DEFAULT_PROMPT}') lets the model solve "
+            f"the task solo, producing NO Agent Team workflow for the profiler to "
+            f"reconstruct.\n"
+            f"  Use: --prompt-version {DEFAULT_AGENT_TEAM_PROMPT}\n"
+            f"  Or, to intentionally override (not recommended): "
+            f"--allow-non-agent-team-prompt"
+        )
+
+    # kind is None -> unknown/unregistered prompt with no explicit declaration.
+    raise ValueError(
+        f"Agent '{AGENT_TEAM_OFFICIAL}' got --prompt-version '{prompt_version}', "
+        f"which is not a registered prompt and has no declared kind.\n"
+        f"  Declare it explicitly with: --prompt-kind {PROMPT_KIND_AGENT_TEAM} "
+        f"(if it really is an Agent Team prompt),\n"
+        f"  or use a registered Agent Team prompt: --prompt-version "
+        f"{DEFAULT_AGENT_TEAM_PROMPT},\n"
+        f"  or, to intentionally run an unsafe non-Agent-Team prompt: "
+        f"--allow-non-agent-team-prompt"
+    )
+
 
 def get_next_trial_name(base_name: str, result_dir: Path) -> str:
     """Generate next trial name with auto-incrementing suffix.
@@ -157,7 +267,9 @@ class MilestoneRunner:
         keep_container: bool = False,
         force: bool = False,
         main_branch: str = "main",
-        prompt_version: str = "milestone_v1",
+        prompt_version: Optional[str] = None,
+        allow_non_agent_team_prompt: bool = False,
+        prompt_kind: Optional[str] = None,
         test_masking: bool = True,
         reasoning_effort: Optional[str] = None,
         trial_name: Optional[str] = None,
@@ -177,7 +289,14 @@ class MilestoneRunner:
             keep_container: Keep container after completion
             force: Force recreate container
             main_branch: Name of main branch
-            prompt_version: Prompt template version
+            prompt_version: Prompt template version, or None to auto-resolve.
+                None means "not specified" and resolves to milestone_v1 for most
+                agents, or milestone_v1_agent_team_official for the official
+                Agent Team adaptor. Only the resolved concrete version is stored
+                on self.prompt_version.
+            allow_non_agent_team_prompt: Escape hatch. When True, permits the
+                official Agent Team adaptor to run with a non-Agent-Team prompt.
+                Not recommended (see resolve_prompt_version).
             test_masking: Enable test masking (default: True)
             trial_name: Trial name for unique container naming
             max_retries: Max agent execution retry attempts (default: 5)
@@ -195,7 +314,13 @@ class MilestoneRunner:
         self.keep_container = keep_container
         self.force = force
         self.main_branch = main_branch
-        self.prompt_version = prompt_version
+        # Authoritative prompt-version resolution: enforce the Agent-Team prompt
+        # invariant here (not only in the CLI) so any programmatic caller gets it
+        # too. Store only the resolved concrete version. Raises ValueError on an
+        # unsafe explicit choice for the official AT adaptor.
+        self.prompt_version = resolve_prompt_version(
+            self.agent_name, prompt_version, allow_non_agent_team_prompt, prompt_kind
+        )
         self.test_masking = test_masking
         self.reasoning_effort = reasoning_effort
         self.trial_name = trial_name
@@ -1505,7 +1630,7 @@ Output Structure:
     parser.add_argument(
         "--agent",
         default="claude-code",
-        choices=["claude-code", "codex", "gemini-cli", "openhands", "claude-code-agent-team"],
+        choices=["claude-code", "codex", "gemini-cli", "openhands", "claude-code-agent-team", "claude-code-agent-team-official"],
         help="Agent framework to use (default: claude-code)",
     )
     parser.add_argument(
@@ -1533,8 +1658,34 @@ Output Structure:
     )
     parser.add_argument(
         "--prompt-version",
-        default="milestone_v1",
-        help="Prompt template version (default: milestone_v1)",
+        default=None,
+        help=(
+            "Prompt template version. Default: 'milestone_v1' for most agents; "
+            "'milestone_v1_agent_team_official' for the "
+            "'claude-code-agent-team-official' agent (which requires an Agent Team "
+            "prompt)."
+        ),
+    )
+    parser.add_argument(
+        "--prompt-kind",
+        default=None,
+        choices=list(PROMPT_KINDS),
+        help=(
+            "Declare the kind of a custom/unregistered --prompt-version "
+            "(single_agent | agent_team). Registered prompts already carry a kind; "
+            "use this to intentionally run a custom prompt as an Agent Team prompt, "
+            "e.g. --prompt-version my_custom_prompt --prompt-kind agent_team."
+        ),
+    )
+    parser.add_argument(
+        "--allow-non-agent-team-prompt",
+        action="store_true",
+        help=(
+            "Escape hatch: permit the 'claude-code-agent-team-official' agent to run "
+            "with a non-Agent-Team prompt (e.g. milestone_v1). NOT recommended — the "
+            "run may pass the benchmark solo and produce no Agent Team workflow for "
+            "the profiler."
+        ),
     )
     parser.add_argument(
         "--main-branch",
@@ -1564,6 +1715,11 @@ Output Structure:
         parser.error(f"Workspace root not found: {args.workspace_root}")
     if not args.srs_path.exists():
         parser.error(f"SRS file not found: {args.srs_path}")
+
+    # Prompt-version resolution (Agent-Team safety) is enforced authoritatively in
+    # MilestoneRunner.__init__ so programmatic callers get the same invariant. The
+    # CLI forwards the raw parsed value and converts the constructor's ValueError
+    # into a clean argparse error at construction time below.
 
     # Auto-generate output_dir if not specified
     if args.output_dir is None:
@@ -1604,25 +1760,32 @@ Output Structure:
             logger.warning(f"Force mode: removing existing directory {args.output_dir}")
             shutil.rmtree(args.output_dir)
 
-    # Create and run MilestoneRunner
-    runner = MilestoneRunner(
-        workspace_root=args.workspace_root,
-        milestone_id=args.milestone_id,
-        srs_path=args.srs_path,
-        output_dir=args.output_dir,
-        image_name=args.image,
-        model=args.model,
-        timeout_ms=args.timeout * 1000,
-        agent_name=args.agent,
-        keep_container=args.keep,
-        force=args.force,
-        main_branch=args.main_branch,
-        prompt_version=args.prompt_version,
-        test_masking=not args.no_test_masking,
-        reasoning_effort=args.reasoning_effort,
-        trial_name=trial_name,
-        max_retries=args.max_retries,
-    )
+    # Create and run MilestoneRunner. Prompt-version safety is enforced inside the
+    # constructor; convert its ValueError into a clean argparse error here.
+    try:
+        runner = MilestoneRunner(
+            workspace_root=args.workspace_root,
+            milestone_id=args.milestone_id,
+            srs_path=args.srs_path,
+            output_dir=args.output_dir,
+            image_name=args.image,
+            model=args.model,
+            timeout_ms=args.timeout * 1000,
+            agent_name=args.agent,
+            keep_container=args.keep,
+            force=args.force,
+            main_branch=args.main_branch,
+            prompt_version=args.prompt_version,
+            allow_non_agent_team_prompt=args.allow_non_agent_team_prompt,
+            prompt_kind=args.prompt_kind,
+            test_masking=not args.no_test_masking,
+            reasoning_effort=args.reasoning_effort,
+            trial_name=trial_name,
+            max_retries=args.max_retries,
+        )
+    except ValueError as e:
+        parser.error(str(e))
+    logger.info(f"Prompt version: {runner.prompt_version} (agent: {args.agent})")
 
     try:
         result = runner.run()

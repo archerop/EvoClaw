@@ -152,6 +152,7 @@ def get_agent_framework(name: str, **kwargs) -> AgentFramework:
     # Import implementations to trigger registration
     from harness.e2e.agents import claude_code  # noqa: F401
     from harness.e2e.agents import claude_code_agent_team  # noqa: F401
+    from harness.e2e.agents import claude_code_agent_team_official  # noqa: F401
     from harness.e2e.agents import codex  # noqa: F401
     from harness.e2e.agents import gemini  # noqa: F401
     from harness.e2e.agents import openhands  # noqa: F401
